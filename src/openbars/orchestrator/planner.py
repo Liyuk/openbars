@@ -44,7 +44,7 @@ from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
-from typing import Protocol
+from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
 from openbars.calendars import cn as cn_calendar
@@ -309,6 +309,7 @@ class Plan:
     jobs: tuple[Job, ...]
     budget: Budget
     notes: tuple[PlanNote, ...] = ()
+    already_queued: int = 0  # backfills skipped because an active job already covers them
 
     def __iter__(self):
         return iter(self.jobs)
@@ -548,6 +549,7 @@ class DefaultPlanner:
         instruments: InstrumentMaster | None = None,
         hourly_alignment: HourlyAlignment = HourlyAlignment.SESSION_OPEN,
         include_extended_hours: bool = False,
+        state: Any | None = None,
     ) -> None:
         # ``instruments`` (optional): a crypto pair master. When given, a crypto symbol is
         # planned for a provider only if ``resolve(symbol, provider=...)`` hits; otherwise the
@@ -559,6 +561,8 @@ class DefaultPlanner:
         self.providers = providers
         self.policies = policies
         self.max_window_days = max_window_days
+        # Optional state store for backfill dedupe; coverage.state is used when present.
+        self.state = state
 
     def plan(
         self,
@@ -579,19 +583,21 @@ class DefaultPlanner:
         jobs: dict[str, Job] = {}
         caps_by_job: dict[str, SourceCapability] = {}
         notes: list[PlanNote] = []
+        already_queued = [0]
 
         for market in sorted(selection.markets, key=lambda m: m.value):
             for interval in sorted(selection.intervals, key=lambda i: i.value):
                 self._plan_one(
                     selection, coverage, now, market, interval, providers,
                     symbols_by_market.get(market, []), jobs, caps_by_job, notes,
+                    already_queued,
                 )  # fmt: skip
 
         ordered = tuple(
             sorted(jobs.values(), key=lambda j: (j.priority, j.provider, j.job_id))
         )
         budget = self._budget(ordered, caps_by_job, providers, selection)
-        return Plan(ordered, budget, tuple(notes))
+        return Plan(ordered, budget, tuple(notes), already_queued[0])
 
     # -- per market x interval -----------------------------------------------------------
     def _plan_one(
@@ -606,6 +612,7 @@ class DefaultPlanner:
         jobs: dict[str, Job],
         caps_by_job: dict[str, SourceCapability],
         notes: list[PlanNote],
+        already_queued: list[int],
     ) -> None:
         label = f"{market.value}/{interval.value}"
         capable: dict[str, SourceCapability] = {}
@@ -613,6 +620,38 @@ class DefaultPlanner:
             for cap in providers[name].capabilities():
                 if cap.market == market and cap.interval == interval:
                     capable.setdefault(name, cap)
+        # State-store dedupe: a session already covered by a pending / retrying / leased /
+        # running job of any kind must not also become a backfill. ``plan --submit`` leaves
+        # existing rows untouched, so the duplicate would otherwise be a second job id that
+        # fetches and writes the same session again (#227).
+        state = getattr(coverage, "state", None) or self.state
+        active_by_provider: dict[str, list[Job]] = defaultdict(list)
+        if state is not None and hasattr(state, "list_jobs"):
+            try:
+                existing_jobs = state.list_jobs()
+            except Exception:  # noqa: BLE001 - planning must work with read-only stores
+                existing_jobs = []
+            active_states = {JobState.PENDING, JobState.FAILED, JobState.LEASED, JobState.RUNNING}
+            for state_job in existing_jobs:
+                if (
+                    state_job.market is market
+                    and state_job.interval is interval
+                    and state_job.state in active_states
+                ):
+                    active_by_provider[state_job.provider].append(state_job)
+
+        def already_covered(provider: str, day: date, instruments: tuple[str, ...]) -> bool:
+            for state_job in active_by_provider.get(provider, ()):
+                if not state_job.window.start <= day <= state_job.window.end:
+                    continue
+                if (
+                    instruments == WHOLE_MARKET
+                    or state_job.instruments == WHOLE_MARKET
+                    or set(instruments) & set(state_job.instruments)
+                ):
+                    return True
+            return False
+
         if not capable:
             notes.append(
                 PlanNote(
@@ -722,9 +761,12 @@ class DefaultPlanner:
             source_latest = max(ready_sessions(capable[name], readiness_candidates), default=None)
             for day in sorted(planned, reverse=True):
                 daily = day == source_latest
+                kind = JobKind.DAILY if daily else JobKind.BACKFILL
+                if kind is JobKind.BACKFILL and already_covered(name, day, WHOLE_MARKET):
+                    already_queued[0] += 1
+                    continue
                 emit(
-                    JobKind.DAILY if daily else JobKind.BACKFILL, name, WHOLE_MARKET,
-                    DateRange(day, day),
+                    kind, name, WHOLE_MARKET, DateRange(day, day),
                     PRIORITY_DAILY_WHOLE_MARKET if daily else PRIORITY_BACKFILL_WHOLE_MARKET,
                 )  # fmt: skip
             whole_done = set(have) | set(planned)
@@ -765,6 +807,15 @@ class DefaultPlanner:
                     )
                 )
                 missing = [d for d in eligible if d not in have]
+                # A retrying daily job for an older session still covers it: filter that day
+                # from the backfill before splitting windows, but keep the latest session as
+                # its own daily job (the same job id then dedupes on submit).
+                outstanding = [
+                    d for d in missing
+                    if d == source_latest or not already_covered(name, d, (sym,))
+                ]
+                already_queued[0] += len(missing) - len(outstanding)
+                missing = outstanding
                 primary_covered[sym] |= have | set(
                     missing
                 )  # covered now or by this plan

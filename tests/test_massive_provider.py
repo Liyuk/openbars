@@ -256,10 +256,21 @@ def test_grouped_payload_errors(name, code, retryable):
     assert err.value.code == code and err.value.retryable is retryable
 
 
+def test_grouped_delayed_is_data_not_ready():
+    body = json.dumps({
+        "status": "DELAYED", "adjusted": True, "results": [],
+        "request_id": "synthetic-request-8",
+    })
+    with pytest.raises(ProviderError) as err:
+        provider(Server(httpx.Response(200, text=body))).fetch_bars(request_for())
+    assert err.value.code == "data_not_ready" and err.value.retryable
+
+
 def test_grouped_missing_results_is_empty_result():
     body = json.dumps({"status": "OK", "adjusted": True, "request_id": "synthetic-request-9"})
     with pytest.raises(ProviderError) as err:
         provider(Server(httpx.Response(200, text=body))).fetch_bars(request_for())
+    # OK without rows is not "not published yet": it uses the ordinary attempt budget.
     assert err.value.code == "empty_result" and err.value.retryable
 
 

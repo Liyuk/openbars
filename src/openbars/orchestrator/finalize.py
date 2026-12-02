@@ -27,7 +27,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -47,6 +47,20 @@ from openbars.reconcile.reconciler import MemoryReconciler
 from openbars.storage.rows import hourly_adjustment, raw_ingested_at
 
 CanonicalWriter = Callable[[Sequence[CanonicalDailyRow], Market], object]
+# Rewriting the same source content must not create a new revision/part. These fields describe
+# how the row arrived, or the revision of identical content, not what the row says.
+_CANONICAL_LINEAGE = frozenset({"generated_at", "source_fetch_id", "revision"})
+
+
+def _same_canonical_content(previous: Any, incoming: Any) -> bool:
+    # ``previous`` is a stored CanonicalBarRow and ``incoming`` a CanonicalDailyRow: compare
+    # the content fields they share, ignoring storage-only columns and lineage/revision.
+    incoming_names = {item.name for item in fields(incoming)}
+    return all(
+        getattr(previous, item.name) == getattr(incoming, item.name)
+        for item in fields(previous)
+        if item.name not in _CANONICAL_LINEAGE and item.name in incoming_names
+    )
 
 
 def _freshness_wins(rows: Sequence[Any], canonical: Any, market: Market) -> tuple[list[Any], list[dict[str, Any]]]:
@@ -77,6 +91,8 @@ def _freshness_wins(rows: Sequence[Any], canonical: Any, market: Market) -> tupl
                            "ohlcv_differs": any(getattr(previous, c) != getattr(incoming, c) for c in ("open", "high", "low", "close", "volume"))})
             continue
         if previous is not None:
+            if _same_canonical_content(previous, incoming):
+                continue  # identical content: the stored row (and its revision) already wins
             incoming = replace(incoming, revision=max(incoming.revision, previous.revision + 1))
             differs = any(getattr(previous, c) != getattr(incoming, c) for c in ("open", "high", "low", "close", "volume"))
             reason = "provisional_to_final" if previous.freshness == "provisional" and incoming.freshness == "final" else "same_tier_rewrite"
@@ -292,6 +308,8 @@ class ReconcilingSink:
                     })
                     continue
                 if previous is not None:
+                    if _same_canonical_content(previous, candidate):
+                        continue  # identical re-write: no second part and no bumped revision
                     candidate = replace(candidate, revision=max(candidate.revision, previous.revision + 1))
                 rows.append(candidate)
         if rows:

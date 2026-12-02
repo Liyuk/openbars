@@ -96,6 +96,14 @@ def format_settings(settings: Settings, *, config_path: str | Path | None = None
     if settings.schedule:
         lines.append(f"schedule: {_mapping_preview(settings.schedule, secrets)}")
         lines.append("  note: display/record only; actual runs are triggered by an external scheduler.")
+    retry = settings.retry
+    lines.append(
+        "retry: data_not_ready every "
+        f"{retry.data_not_ready_interval.total_seconds() / 60:g}m, "
+        f"{retry.data_not_ready_max_retries} retries, "
+        f"wait {retry.data_not_ready_max_wait.total_seconds() / 3600:g}h "
+        f"({'on' if retry.wait_for_data_not_ready else 'off'})"
+    )
     lines.append("notify:")
     if not settings.notify.webhooks:
         lines.append("  (no webhooks)")

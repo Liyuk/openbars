@@ -1085,6 +1085,34 @@ class BarReader(Protocol):
    (`StateStore.retry_jobs`) moves matching `dead` / `failed` rows back to `pending`, resets
    `attempts`, clears `retry_at` and keeps `last_error` and the checkpoint; the next `run`
    picks them up. Permanent errors are therefore never retried forever.
+
+   **`data_not_ready`** (for example a `DELAYED` grouped-daily response) is not a provider
+   failure: it raises a retryable error, never feeds the circuit breaker and does not consume
+   the generic per-job attempt budget (the job keeps its `attempts` count). Only a response
+   whose status confirms it is too early maps here: an `OK` answer without rows is still an
+   `empty_result`, an ordinary retryable error that consumes attempts and can end `dead`.
+   Without a provider hint the retry time is derived statelessly from the job row: a
+   session's window opens at
+   00:15 America/New_York on the day after its `window_end` and lasts
+   `retry.data_not_ready_max_wait_minutes` (default 210), capped at
+   `retry.data_not_ready_interval_minutes * retry.data_not_ready_max_retries` (default
+   45 x 4). While `now + interval` still fits that window the job retries after the interval,
+   which yields exactly `max_retries` retries per night; afterwards, or before the window
+   opens, it waits for the next 00:15 ET slot. Because the window comes from the stored job
+   fields, a restarted process cannot reset the cap and no extra state or schema change is
+   needed. `run --until-idle` waits for those retries when nothing else is claimable, bounded
+   from run start by `retry.data_not_ready_max_wait_minutes`, and sleeps in bounded chunks
+   through the injectable sleep function. **While it waits, the run keeps holding the
+   scheduler lock**, so a second scheduler cannot start in the meantime and a scheduled
+   invocation is blocked until the wait ends. `--no-wait-data-not-ready` (or
+   `retry.wait_for_data_not_ready: false`) returns as soon as nothing is claimable instead:
+   the lock is released early and the pending same-night retries are left to the next run.
+
+   Re-planning also deduplicates: a backfill session already covered by a non-terminal job
+   (pending / failed-with-retry / leased / running) of any kind for the same
+   provider/market/interval is reported in the plan as already queued instead of becoming a
+   second job id. An identical canonical re-write keeps the stored revision and part, and
+   `_status/runs/*.json` counts unique instruments per session rather than the sum over jobs.
 6. **Daily increment**: schedule per source `latency` (for example the previous session after
    06:30 ET), primary sources first, fallbacks after.
 7. **Backfill budget**: `openbars plan` reports the expected request count, minimum duration

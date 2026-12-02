@@ -511,6 +511,14 @@ class MassiveProvider(HttpProviderAdapter):
             params={"adjusted": "true", "include_otc": "false", "apiKey": key},
         )
         payload = self.json_object(response)
+        if payload.get("status") == "DELAYED":
+            # The grouped-daily endpoint only promises complete sessions from 00:00 ET on
+            # the next calendar day; DELAYED means this session is not ready yet.
+            raise ProviderError(
+                "data_not_ready",
+                f"provider status 'DELAYED' for XNYS session {session.isoformat()}",
+                retryable=True,
+            )
         self._check_status(payload, allowed=("OK",))
         if payload.get("adjusted") is not True:
             raise ProviderError(
@@ -518,6 +526,9 @@ class MassiveProvider(HttpProviderAdapter):
             )
         results = payload.get("results")
         if results is None or results == []:
+            # Only an explicit ``DELAYED`` status proves the session is not published yet.
+            # An ``OK`` answer without rows is a normal (retryable) empty result and must
+            # go through the generic attempt budget like any other provider error.
             raise ProviderError(
                 "empty_result",
                 f"no bars returned for XNYS session {session.isoformat()}",

@@ -27,7 +27,7 @@ import os
 import re
 from collections.abc import Mapping
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -40,6 +40,7 @@ from openbars.config.schema import (
     NotifyConfig,
     ProviderConfig,
     RetentionRule,
+    RetryConfig,
     Selection,
     Settings,
     WebhookConfig,
@@ -321,12 +322,59 @@ def parse_settings(data: Any, env: Mapping[str, str] | None = None) -> Settings:
         retention=_retention_rules(storage.get("retention")),
         reconcile=dict(_section(data, "reconcile")),
         schedule=dict(_section(data, "schedule")),
+        retry=_retry_config(_section(data, "retry")),
         notify=_notify_config(_section(data, "notify"), env or {}),
         **kwargs,
     )
 
 
 _RETENTION_KEYS = frozenset({"layer", "keep_years", "provider", "market", "interval"})
+
+_RETRY_KEYS = frozenset({
+    "data_not_ready_interval_minutes",
+    "data_not_ready_max_retries",
+    "data_not_ready_max_wait_minutes",
+    "wait_for_data_not_ready",
+})
+
+
+def _retry_config(section: Mapping[str, Any]) -> RetryConfig:
+    """``retry:`` section: same-night ``data_not_ready`` retries (#227).
+
+    Only the canonical keys documented in ``config.example.yaml`` are accepted; unknown
+    keys are an error so a typo cannot silently fall back to a default.
+    """
+    if not section:
+        return RetryConfig()
+    unknown = sorted(set(map(str, section)) - _RETRY_KEYS)
+    if unknown:
+        raise ConfigError(f"retry: unknown keys {unknown}")
+    defaults = RetryConfig()
+    interval = _non_negative_float(
+        section.get(
+            "data_not_ready_interval_minutes",
+            defaults.data_not_ready_interval.total_seconds() / 60,
+        ),
+        "retry.data_not_ready_interval_minutes",
+    )
+    wait = _non_negative_float(
+        section.get(
+            "data_not_ready_max_wait_minutes",
+            defaults.data_not_ready_max_wait.total_seconds() / 60,
+        ),
+        "retry.data_not_ready_max_wait_minutes",
+    )
+    retries = section.get("data_not_ready_max_retries", defaults.data_not_ready_max_retries)
+    if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
+        raise ConfigError("retry.data_not_ready_max_retries must be a whole number >= 0")
+    wait_flag = section.get("wait_for_data_not_ready", defaults.wait_for_data_not_ready)
+    return RetryConfig(
+        data_not_ready_interval=timedelta(minutes=interval),
+        data_not_ready_max_retries=retries,
+        data_not_ready_max_wait=timedelta(minutes=wait),
+        wait_for_data_not_ready=_as_bool(wait_flag, "retry.wait_for_data_not_ready"),
+    )
+
 
 def _notify_config(section: Mapping[str, Any], env: Mapping[str, str]) -> NotifyConfig:
     """``notify:`` section: webhook targets and the overall delivery budget (#219).
