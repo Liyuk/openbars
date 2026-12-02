@@ -128,6 +128,14 @@ def _build_parser() -> argparse.ArgumentParser:
         run.add_argument("--max-jobs", type=int, default=None, help="stop after claiming N jobs")
         run.add_argument("--workers", type=int, default=1, help="worker threads (default 1)")
         run.add_argument("--accept-budget", action="store_true", help="accept a large non-daily request budget")
+        run.add_argument(
+            "--no-wait-data-not-ready", "--no-wait", dest="no_wait_data_not_ready",
+            action="store_true",
+            help=(
+                "do not wait for same-night data_not_ready retries (run --until-idle "
+                "returns and releases the scheduler lock immediately)"
+            ),
+        )
         run.add_argument("--lease-ttl", type=float, default=DEFAULT_LEASE_TTL.total_seconds(), help=argparse.SUPPRESS)
 
     status = sub.add_parser("status", help="job counts, dead jobs and raw coverage per interval")
@@ -351,7 +359,8 @@ def _make_plan(settings: Settings, providers: Mapping[str, Any], backend: Any, n
 
 def _print_plan(out: _Out, plan: Plan, state: SqliteStateStore | None, extra_notes: list[str]) -> int:
     new = len(plan) if state is None else sum(1 for job in plan.jobs if state.load_job(job.job_id) is None)
-    out.line(f"plan: {len(plan)} jobs ({new} new, {len(plan) - new} already queued)")
+    already = len(plan) - new + plan.already_queued
+    out.line(f"plan: {len(plan) + plan.already_queued} jobs ({new} new, {already} already queued)")
     out.line("freshness tiers are separate from coverage: provisional != final; coverage is not a completeness guarantee")
     for (provider, kind), count in plan.counts().items():
         out.line(f"  {provider:<10} {kind:<9} {count}")
@@ -476,6 +485,11 @@ def _run(args: argparse.Namespace, settings: Settings, out: _Out, factory: Provi
             lock_path=scheduler_lock_path(root / "state.db"),
             clock=clock,
             redact=out._scrub,
+            retry=settings.retry,
+            wait_for_data_not_ready=(
+                settings.retry.wait_for_data_not_ready
+                and not getattr(args, "no_wait_data_not_ready", False)
+            ),
         )
         with orch:
             now = clock()

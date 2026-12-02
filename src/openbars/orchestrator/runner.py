@@ -6,12 +6,13 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from dataclasses import dataclass, replace
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Protocol
 from zoneinfo import ZoneInfo
 
+from openbars.config.schema import RetryConfig
 from openbars.orchestrator.jobs import Job, JobState
 from openbars.orchestrator.lock import SchedulerLock
 from openbars.orchestrator.nodes import CollectorNode, JobResult
@@ -52,6 +53,18 @@ def next_data_ready_time(now: datetime) -> datetime:
     return candidate.astimezone(UTC)
 
 
+def data_ready_window_start(session_end: date) -> datetime:
+    """00:15 America/New_York on the day after ``session_end`` (as UTC).
+
+    That is the first slot at which a grouped-daily session is normally published, and
+    therefore the start of the same-night ``data_not_ready`` retry window for it.
+    """
+    local = datetime(
+        session_end.year, session_end.month, session_end.day, 0, 15, tzinfo=NEW_YORK
+    ) + timedelta(days=1)
+    return local.astimezone(UTC)
+
+
 class LocalOrchestrator:
     """Claims jobs from the state store and runs them on a local node.
 
@@ -73,9 +86,18 @@ class LocalOrchestrator:
         clock: Callable[[], datetime] | None = None,
         sleep: Callable[[float], None] | None = None,
         redact: Callable[[str], str] | None = None,
+        retry: RetryConfig | None = None,
+        wait_for_data_not_ready: bool | None = None,
     ) -> None:
         if workers < 1:
             raise ValueError("workers must be at least 1")
+        retry = retry or RetryConfig()
+        if wait_for_data_not_ready is not None:
+            retry = replace(retry, wait_for_data_not_ready=wait_for_data_not_ready)
+        if retry.data_not_ready_interval < timedelta(0) or retry.data_not_ready_max_wait < timedelta(0):
+            raise ValueError("data_not_ready retry durations must not be negative")
+        if retry.data_not_ready_max_retries < 0:
+            raise ValueError("data_not_ready_max_retries must not be negative")
         self.store = store
         self.nodes = [nodes] if hasattr(nodes, "execute") else list(nodes)  # type: ignore[arg-type]
         self.policies = dict(policies or {})
@@ -85,6 +107,7 @@ class LocalOrchestrator:
         self._clock = clock or (lambda: datetime.now(UTC))
         self._sleep = sleep or time.sleep
         self._redact = redact or (lambda text: text)
+        self.retry = retry
         self._retry: dict[str, RetryState] = {}
         self._mutex = threading.Lock()
         self._stop = threading.Event()
@@ -165,6 +188,7 @@ class LocalOrchestrator:
         self, counters: dict[str, int], until_idle: bool, max_jobs: int | None, poll_seconds: float
     ) -> None:
         self._reap()
+        wait_deadline = self._clock() + self.retry.data_not_ready_max_wait
         in_flight: dict[Future[None], str] = {}
         pool = ThreadPoolExecutor(max_workers=self.workers) if self.workers > 1 else None
         try:
@@ -201,11 +225,59 @@ class LocalOrchestrator:
                     self._reap()
                     continue
                 if until_idle:
+                    if self._wait_for_data_not_ready(wait_deadline):
+                        continue
                     return
                 self._sleep(poll_seconds)
         finally:
             if pool is not None:
                 pool.shutdown(wait=True)
+
+    def _wait_for_data_not_ready(self, wait_deadline: datetime) -> bool:
+        """Sleep until the earliest same-night ``data_not_ready`` retry, if within the window.
+
+        ``run --until-idle`` otherwise returns as soon as nothing is claimable at that
+        instant, which would leave a ``DELAYED`` grouped-daily session waiting for the next
+        external schedule. The wait is bounded from run start by
+        ``retry.data_not_ready_max_wait``; sleeping uses the injected ``_sleep`` (in chunks)
+        so a fake clock makes tests instant and ``stop()`` stays responsive.
+        """
+        if not self.retry.wait_for_data_not_ready:
+            return False
+        now = self._clock()
+        if now >= wait_deadline:
+            return False
+        try:
+            jobs = self.store.list_jobs(state=JobState.FAILED)
+        except Exception:  # noqa: BLE001 - a custom store without list_jobs simply does not wait
+            return False
+        last_codes: dict[str, str | None] = {}
+        try:
+            for fetch in self.store.list_fetches():
+                if fetch.job_id and fetch.status in {"error", "partial"}:
+                    last_codes[fetch.job_id] = fetch.error_code
+        except Exception:  # noqa: BLE001 - fetch_log is only a fallback hint
+            last_codes = {}
+        candidates = [
+            job.retry_at
+            for job in jobs
+            if job.retry_at is not None
+            and job.retry_at > now
+            and job.retry_at <= wait_deadline
+            and (
+                DATA_NOT_READY in (job.last_error or "")
+                or last_codes.get(job.job_id) == DATA_NOT_READY
+            )
+        ]
+        if not candidates:
+            return False
+        target = min(candidates)
+        while not self._stop.is_set():
+            now = self._clock()
+            if now >= target:
+                return True
+            self._sleep(min((target - now).total_seconds(), 60.0))
+        return False
 
     def _has_active_leases(self) -> bool:
         counts = self.store.count_jobs()
@@ -240,6 +312,34 @@ class LocalOrchestrator:
         with self._mutex:
             counters[outcome] += 1
 
+    def _same_night_window(self, job: Job) -> tuple[datetime, datetime]:
+        """``(start, end)`` of the same-night retry window for ``job`` (UTC).
+
+        The window opens when the session is normally published (00:15 ET after
+        ``job.window.end``) and lasts ``data_not_ready_max_wait``, capped at
+        ``interval * data_not_ready_max_retries`` so the number of retries is implied by
+        the window itself. That keeps the cap stateless: a restarted process derives the
+        same window from the job row instead of from in-memory counters.
+        """
+        start = data_ready_window_start(job.window.end)
+        budget = self.retry.data_not_ready_interval * self.retry.data_not_ready_max_retries
+        return start, start + min(self.retry.data_not_ready_max_wait, budget)
+
+    def _next_data_not_ready_retry(self, job: Job, now: datetime) -> datetime:
+        """Next same-night retry inside the window, else the next 00:15 ET slot.
+
+        Stateless on purpose: retrying every ``data_not_ready_interval`` while
+        ``now + interval`` still fits the window yields exactly
+        ``data_not_ready_max_retries`` retries per night, whether or not the process was
+        restarted in between.
+        """
+        interval = self.retry.data_not_ready_interval
+        start, end = self._same_night_window(job)
+        candidate = now + interval
+        if interval > timedelta(0) and start <= now and candidate <= end:
+            return candidate
+        return max(next_data_ready_time(now), start)
+
     def _finish(self, job: Job, result: JobResult) -> str:
         now = self._clock()
         state = self.retry_state(job.provider)
@@ -253,8 +353,22 @@ class LocalOrchestrator:
         message = self._redact(result.error or result.error_code or "job failed")[:1000]
         policy = self._policy(job.provider)
         hint = result.retry_at
-        if result.error_code == DATA_NOT_READY and hint is None:
-            hint = next_data_ready_time(now)
+
+        if result.error_code == DATA_NOT_READY and result.retryable:
+            # Not ready yet says nothing about provider health and must not consume the
+            # generic attempt budget (which would turn a same-night retry into DEAD).
+            if hint is None:
+                retry_at = self._next_data_not_ready_retry(job, now)
+            else:
+                retry_at = hint
+            message = self._redact(
+                f"{DATA_NOT_READY}: {result.error or result.error_code or 'not ready'}"
+            )[:1000]
+            self.store.finish_job(
+                job.job_id, JobState.FAILED, now=now, attempts=job.attempts,
+                retry_at=retry_at, last_error=message,
+            )  # fmt: skip
+            return "failed"
 
         with self._mutex:
             if result.error_code in NON_CIRCUIT_CODES:

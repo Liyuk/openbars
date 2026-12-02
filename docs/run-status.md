@@ -66,8 +66,8 @@ A status write failure is a warning on stderr; it changes neither the exit code 
 | `sessions[]` | One entry per `(market, interval, session_date)`: sessions this run wrote rows for, plus sessions whose jobs failed. |
 | `sessions[].tier` | Freshness tier, `provisional` or `final`. Only `final` is produced today; provisional same-day rows are a later step, the field is reserved. |
 | `sessions[].outcome` | Summary of the jobs that targeted that session: `success` or `failed`. |
-| `sessions[].rows.raw` | Raw bars this run stored for the session. |
-| `sessions[].rows.canonical` | Canonical rows this run reconciled and wrote for the session. |
+| `sessions[].rows.raw` | Unique instruments with raw bars stored for the session this run (a repeated fetch of the same symbol counts once). |
+| `sessions[].rows.canonical` | Unique instruments with canonical rows reconciled for the session this run (a repeated job counts once). |
 | `sessions[].providers` | Sources that contributed rows for the session in this run, sorted. |
 | `storage.backend` | Storage backend the run used. No path is published. |
 | `error` | Short top-level summary (`"2 job(s) did not complete"`) when the outcome is `partial` or `failed`, else `null`. Never a path, URL or credential. |

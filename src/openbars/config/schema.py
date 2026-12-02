@@ -4,10 +4,42 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from typing import Mapping
 
 from openbars.core.models import Adjustment, HourlyAlignment, Interval, Market
+
+DEFAULT_DATA_NOT_READY_INTERVAL = timedelta(minutes=45)
+DEFAULT_DATA_NOT_READY_MAX_RETRIES = 4
+# Hard upper bound for a same-night window; the effective span is capped at
+# ``interval * max_retries``, so the defaults give a 3-hour window from 00:15 ET.
+DEFAULT_DATA_NOT_READY_MAX_WAIT = timedelta(hours=3, minutes=30)
+
+
+@dataclass(frozen=True)
+class RetryConfig:
+    """Same-night retry rules for provider data that is not ready yet (issue #227).
+
+    ``data_not_ready`` means the provider answered successfully but the requested session
+    is not published yet. It never consumes the generic per-job attempt budget. The retry
+    window for a session opens at 00:15 America/New_York after its session date and lasts
+    ``data_not_ready_max_wait``, capped at ``interval * data_not_ready_max_retries``; the
+    runner retries at ``data_not_ready_interval`` while that still fits the window and
+    otherwise waits for the next 00:15 window.
+    """
+
+    data_not_ready_interval: timedelta = DEFAULT_DATA_NOT_READY_INTERVAL
+    data_not_ready_max_retries: int = DEFAULT_DATA_NOT_READY_MAX_RETRIES
+    data_not_ready_max_wait: timedelta = DEFAULT_DATA_NOT_READY_MAX_WAIT
+    wait_for_data_not_ready: bool = True
+
+    @property
+    def data_not_ready_interval_seconds(self) -> float:
+        return self.data_not_ready_interval.total_seconds()
+
+    @property
+    def data_not_ready_max_wait_seconds(self) -> float:
+        return self.data_not_ready_max_wait.total_seconds()
 
 
 @dataclass(frozen=True)
@@ -114,6 +146,7 @@ class Settings:
     universe: Mapping[Market, tuple[str, ...]] = field(default_factory=dict)
     reconcile: Mapping[str, object] = field(default_factory=dict)  # raw ``reconcile:`` section
     schedule: Mapping[str, object] = field(default_factory=dict)  # raw ``schedule:`` section
+    retry: RetryConfig = field(default_factory=RetryConfig)  # ``retry:`` section (#227)
     # Path of the dotenv file that was actually loaded, if any, and how it was chosen.
     env_file: str | None = None
     env_file_source: str | None = None  # --env-file | OPENBARS_ENV_FILE | config.env_file | ./.env

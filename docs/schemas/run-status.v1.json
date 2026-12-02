@@ -107,7 +107,7 @@
           "enum": ["success", "failed"]
         },
         "rows": {
-          "description": "Rows this run wrote for this session: raw bars stored and canonical rows reconciled.",
+          "description": "Unique instruments this run stored raw bars for and reconciled canonical rows for in this session; a repeated fetch of the same symbol counts once.",
           "type": "object",
           "required": ["raw", "canonical"],
           "additionalProperties": false,

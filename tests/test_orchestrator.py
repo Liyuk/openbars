@@ -42,7 +42,8 @@ def job(symbol: str = "TEST1", *, provider: str = "fake", day: date = DAY, end: 
 
 
 class Env:
-    def __init__(self, tmp_path: Path, clock, providers, *, workers: int = 1, ttl: float = 60.0, sink=None) -> None:
+    def __init__(self, tmp_path: Path, clock, providers, *, workers: int = 1, ttl: float = 60.0, sink=None,
+                 **orch_kw) -> None:  # fmt: skip
         self.clock = clock
         self.store = SqliteStateStore(tmp_path / "state.db")
         self.raw = MemoryRawStore()
@@ -53,6 +54,7 @@ class Env:
             policies={n: p.quota_policy() for n, p in self.providers.items()},
             workers=workers, lease_ttl=timedelta(seconds=ttl),
             lock_path=tmp_path / "scheduler.lock", clock=clock, sleep=clock.sleep,
+            **orch_kw,
         )  # fmt: skip
 
     def state(self, j: Job) -> Job:
@@ -198,13 +200,20 @@ def test_quota_exhausted_is_retryable_with_retry_at(make_env, clock):
     assert env.orch.run().done == 1
 
 
-def test_data_not_ready_retries_at_next_0015_new_york(make_env, clock):
-    env = make_env(FakeProvider(behavior=fail_first(1, ProviderError("data_not_ready", "not yet", retryable=True))))
-    j = job()
+def test_data_not_ready_retries_after_the_same_night_interval(make_env, clock):
+    env = make_env(
+        FakeProvider(behavior=fail_first(1, ProviderError("data_not_ready", "not yet", retryable=True))),
+        wait_for_data_not_ready=False,
+    )
+    # 2026-10-16 04:15 UTC = 00:15 EDT: the same-night window of the 2026-10-15 session.
+    clock.now = datetime(2026, 10, 16, 4, 20, tzinfo=UTC)
+    j = job(day=date(2026, 10, 15))
     env.orch.submit([j])
     env.orch.run()
+    # First data_not_ready failure inside the window: retry after the default 45-minute
+    # interval, not at the next day's 00:15 ET slot.
+    assert env.state(j).retry_at == clock.now + timedelta(minutes=45)
     # fixture clock: 2026-10-15 12:00 UTC = 08:00 EDT -> next 00:15 EDT is 2026-10-16 04:15 UTC
-    assert env.state(j).retry_at == datetime(2026, 10, 16, 4, 15, tzinfo=UTC)
     assert next_data_ready_time(datetime(2026, 10, 16, 4, 14, tzinfo=UTC)) == datetime(2026, 10, 16, 4, 15, tzinfo=UTC)
 
 

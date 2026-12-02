@@ -55,8 +55,8 @@ class _Session:
     market: str
     interval: str
     session_date: date
-    raw: int = 0
-    canonical: int = 0
+    raw_instruments: set[str] = field(default_factory=set)
+    canonical_instruments: set[str] = field(default_factory=set)
     failed: bool = False
     tier: str = TIER_FINAL
     providers: set[str] = field(default_factory=set)
@@ -68,9 +68,28 @@ class _Session:
             "session_date": self.session_date.isoformat(),
             "tier": self.tier,
             "outcome": "failed" if self.failed else "success",
-            "rows": {"raw": self.raw, "canonical": self.canonical},
+            # A session is fetched once per symbol; counting jobs/parts would double it.
+            "rows": {
+                "raw": len(self.raw_instruments),
+                "canonical": len(self.canonical_instruments),
+            },
             "providers": sorted(self.providers),
         }
+
+
+def _instrument_identity(item: Any) -> str:
+    """Identity of one instrument row, used to count a session's unique instruments.
+
+    Instruments always carry an id or a symbol, so the fallback is only a safety net for
+    ad-hoc objects. It falls back to the object's identity (``id()``), which is unique per
+    object: such items are counted individually instead of being folded into one, so the
+    count never under-reports an unidentifiable row.
+    """
+    for name in ("instrument_id", "symbol_as_returned", "symbol"):
+        value = getattr(item, name, None)
+        if value:
+            return str(value)
+    return f"unidentified:{id(item)}"
 
 
 def _text(value: object) -> str:
@@ -118,7 +137,7 @@ class RunStatusRecorder:
             for bar in bars:
                 day = bar.session_date or bar.ts_start.date()
                 entry = self._session(market, getattr(bar, "interval", interval), day)
-                entry.raw += 1
+                entry.raw_instruments.add(_instrument_identity(bar))
                 provider = getattr(bar, "provider", None)
                 if provider:
                     entry.providers.add(str(provider))
@@ -139,7 +158,7 @@ class RunStatusRecorder:
                 if day is None or row_market is None:
                     continue
                 entry = self._session(row_market, row_interval, day)
-                entry.canonical += 1
+                entry.canonical_instruments.add(_instrument_identity(row))
                 provider = getattr(row, "provider", None)
                 if provider:
                     entry.providers.add(str(provider))

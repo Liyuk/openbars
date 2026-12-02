@@ -158,6 +158,18 @@ schedule:
   daily_at: "00:15"        # in the timezone below
   timezone: America/New_York
 
+# Same-night retries when a provider answers that data is not ready yet (for example a DELAYED
+# grouped-daily response). Each session gets a retry window that opens at 00:15 America/New_York
+# after the session and lasts max_wait, capped at interval x max_retries; the retry count is
+# derived from the job row, so it survives a restart, and anything left afterwards waits for the
+# next 00:15 ET. Defaults: 45-minute interval, 4 retries, 3.5-hour max wait. `run --until-idle`
+# waits for those retries; `openbars run --no-wait-data-not-ready` disables the waiting.
+retry:
+  data_not_ready_interval_minutes: 45
+  data_not_ready_max_retries: 4
+  data_not_ready_max_wait_minutes: 210
+  wait_for_data_not_ready: true
+
 # Run completion status files and optional webhooks (#219).
 # Every `openbars run` atomically writes <storage.path>/_status/runs/<run_id>.json,
 # latest.json and sessions/<market>/<interval>/<session_date>.json; see docs/run-status.md
