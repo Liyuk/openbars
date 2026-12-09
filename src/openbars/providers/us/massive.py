@@ -183,6 +183,11 @@ def _millis_to_utc(value: Any, field_name: str) -> datetime:
         raise _invalid(f"{field_name} is out of range") from None
 
 
+def _session_of(ts: datetime) -> date:
+    """Return the US trading calendar date for a Massive daily-bar timestamp."""
+    return ts.astimezone(NEW_YORK).date()
+
+
 def _clean_symbols(symbols: Sequence[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(s.strip() for s in symbols if s and s.strip()))
 
@@ -544,7 +549,7 @@ class MassiveProvider(HttpProviderAdapter):
             if not isinstance(symbol, str) or not symbol:
                 raise _invalid("bar ticker is missing or not a string")
             ts = _millis_to_utc(obj.get("t"), "t")
-            if ts.date() != session:
+            if _session_of(ts) != session:
                 raise _invalid("bar date does not match the requested session")
             out.append(self._raw_bar(symbol, obj, ts, feed, fetch_id, series))
         return out
@@ -576,7 +581,7 @@ class MassiveProvider(HttpProviderAdapter):
         fetch_id: str,
         series: BarSeriesIdentity,
     ) -> RawBar:
-        session_date = ts.date()
+        session_date = _session_of(ts)
         vwap: Decimal | None = None
         if obj.get("vw") is not None:
             raw_vwap = decimal_value(obj["vw"], "vw")
@@ -787,7 +792,7 @@ class MassiveProvider(HttpProviderAdapter):
         for item in results:
             obj = require_object(item, "bar")
             ts = _millis_to_utc(obj.get("t"), "t")
-            if not request.window.start <= ts.date() <= request.window.end:
+            if not request.window.start <= _session_of(ts) <= request.window.end:
                 raise _invalid("bar date is outside the requested window")
             out.append(self._raw_bar(symbol, obj, ts, feed, fetch_id, series))
         return out
