@@ -203,6 +203,23 @@ def test_grouped_session_uses_new_york_calendar_date(stamp):
         assert {row.ts_start for row in rows} == {stamp}
 
 
+@pytest.mark.parametrize("stamp", [
+    datetime(2026, 7, 8, 0, tzinfo=timezone.utc),
+    datetime(2026, 7, 7, 4, tzinfo=timezone.utc),
+])
+def test_grouped_edt_session_uses_new_york_calendar_date(stamp):
+    payload = json.loads(fixture("grouped_2024-01-02.json"))
+    for item in payload["results"]:
+        item["t"] = int(stamp.timestamp() * 1000)
+    batch = provider(
+        Server(httpx.Response(200, json=payload)),
+        clock=lambda: datetime(2026, 7, 10, 12, tzinfo=timezone.utc),
+    ).fetch_bars(request_for(start="2026-07-07", end="2026-07-07"))
+
+    assert batch.error is None
+    assert {bar.session_date for bar in batch.bars} == {date(2026, 7, 7)}
+
+
 def test_grouped_session_rejects_different_new_york_date():
     payload = json.loads(fixture("grouped_2024-01-02.json"))
     for item in payload["results"]:

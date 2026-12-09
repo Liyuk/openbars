@@ -184,7 +184,14 @@ def _millis_to_utc(value: Any, field_name: str) -> datetime:
 
 
 def _session_of(ts: datetime) -> date:
-    """Return the US trading calendar date for a Massive daily-bar timestamp."""
+    """Return the New York calendar date for a Massive daily-bar timestamp.
+
+    Observed conventions include ET midnight (04:00Z/05:00Z) and the ET
+    market close (20:00Z/21:00Z). Since 2026-12-07, timestamps have also
+    been seen at 20:00 ET: next-day 01:00Z in EST or 00:00Z in EDT.
+    UTC midnight is intentionally not special-cased: in EDT it belongs to
+    the previous New York calendar date, which is the session date.
+    """
     return ts.astimezone(NEW_YORK).date()
 
 
