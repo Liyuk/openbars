@@ -174,6 +174,66 @@ def test_grouped_session_parses_to_raw_bars():
     assert dict(req.url.params) == {"adjusted": "true", "include_otc": "false", "apiKey": KEY}
 
 
+@pytest.mark.parametrize("stamp", [
+    datetime(2026, 12, 8, 1, tzinfo=timezone.utc),
+    datetime(2026, 12, 7, 5, tzinfo=timezone.utc),
+    datetime(2026, 12, 7, 21, tzinfo=timezone.utc),
+])
+def test_grouped_session_uses_new_york_calendar_date(stamp):
+    payload = json.loads(fixture("grouped_2024-01-02.json"))
+    for item in payload["results"]:
+        item["t"] = int(stamp.timestamp() * 1000)
+    server = Server(httpx.Response(200, json=payload))
+    master = FakeMaster({"TEST1": "inst-1"})
+    batch = provider(
+        server,
+        instrument_master=master,
+        clock=lambda: datetime(2026, 12, 10, 12, tzinfo=timezone.utc),
+    ).fetch_bars(
+        request_for(start="2026-12-07", end="2026-12-07")
+    )
+    assert batch.error is None
+    assert {bar.session_date for bar in batch.bars} == {date(2026, 12, 7)}
+    assert master.calls[0][1] == date(2026, 12, 7)
+    if stamp == datetime(2026, 12, 8, 1, tzinfo=timezone.utc):
+        from openbars.storage.rows import raw_rows_from_batch
+
+        rows = raw_rows_from_batch(batch)
+        assert {row.session_date for row in rows} == {date(2026, 12, 7)}
+        assert {row.ts_start for row in rows} == {stamp}
+
+
+@pytest.mark.parametrize("stamp", [
+    datetime(2026, 7, 8, 0, tzinfo=timezone.utc),
+    datetime(2026, 7, 7, 4, tzinfo=timezone.utc),
+])
+def test_grouped_edt_session_uses_new_york_calendar_date(stamp):
+    payload = json.loads(fixture("grouped_2024-01-02.json"))
+    for item in payload["results"]:
+        item["t"] = int(stamp.timestamp() * 1000)
+    batch = provider(
+        Server(httpx.Response(200, json=payload)),
+        clock=lambda: datetime(2026, 7, 10, 12, tzinfo=timezone.utc),
+    ).fetch_bars(request_for(start="2026-07-07", end="2026-07-07"))
+
+    assert batch.error is None
+    assert {bar.session_date for bar in batch.bars} == {date(2026, 7, 7)}
+
+
+def test_grouped_session_rejects_different_new_york_date():
+    payload = json.loads(fixture("grouped_2024-01-02.json"))
+    for item in payload["results"]:
+        item["t"] = int(datetime(2026, 12, 9, 1, tzinfo=timezone.utc).timestamp() * 1000)
+    with pytest.raises(ProviderError) as err:
+        provider(
+            Server(httpx.Response(200, json=payload)),
+            clock=lambda: datetime(2026, 12, 10, 12, tzinfo=timezone.utc),
+        ).fetch_bars(
+            request_for(start="2026-12-07", end="2026-12-07")
+        )
+    assert err.value.code == "invalid_payload"
+
+
 def test_grouped_without_master_leaves_instrument_id_none():
     batch = provider(Server(ok("grouped_2024-01-02.json"))).fetch_bars(request_for())
     assert all(b.instrument_id is None for b in batch.bars)
@@ -340,6 +400,22 @@ def test_ticker_range_paginates_via_next_url():
     }
     assert dict(second.url.params) == {"cursor": "synthetic-cursor-1", "apiKey": KEY}
     assert len(gate.calls) == 2
+
+
+def test_ticker_range_uses_new_york_calendar_date_for_window():
+    payload = json.loads(fixture("range_zzza.json"))
+    payload["results"][0]["t"] = int(datetime(2026, 12, 8, 1, tzinfo=timezone.utc).timestamp() * 1000)
+    batch = provider(Server(httpx.Response(200, json=payload))).fetch_bars(
+        request_for("ZZZA", start="2026-12-07", end="2026-12-07")
+    )
+    assert [bar.session_date for bar in batch.bars] == [date(2026, 12, 7)]
+
+    payload["results"][0]["t"] = int(datetime(2026, 12, 9, 1, tzinfo=timezone.utc).timestamp() * 1000)
+    with pytest.raises(ProviderError) as err:
+        provider(Server(httpx.Response(200, json=payload))).fetch_bars(
+            request_for("ZZZA", start="2026-12-07", end="2026-12-07")
+        )
+    assert err.value.code == "invalid_payload"
 
 
 def test_next_url_key_is_replaced_by_configured_key():
