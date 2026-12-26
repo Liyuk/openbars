@@ -1690,7 +1690,7 @@ wheels = [
 
 [[package]]
 name = "tushare"
-version = "1.4.29"
+version = "1.4.30"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "bs4" },
@@ -1701,9 +1701,9 @@ dependencies = [
     { name = "tqdm" },
     { name = "websocket-client" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/91/a4/5ce99585209410463e4b203d13c73d356c6ac92daea48af182932af7cb61/tushare-1.4.29.tar.gz", hash = "sha256:f578fb778868c0b744ac9173a837b695fd82e8d1b1e0d39c1f882b0e4fef7ecb", size = 128623, upload-time = "2026-03-25T06:33:44.722Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/00/44/fced0beaeb9dffd05486430b099ce56ad59b8aa849768f02c867ab19e258/tushare-1.4.30.tar.gz", hash = "sha256:d7a51cf1a3fcc77fc482902255fbf1bab169ba30dac0925305014323ef34c130", size = 129333, upload-time = "2026-12-18T08:04:33.28Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/33/3e/d426a56e5feac9b0aaada1c6b0745ed03422d4a713295e0bbb44c8ea86fe/tushare-1.4.29-py3-none-any.whl", hash = "sha256:82554af953ea5ac3d8771d42330493181031c7e68dccce03a491c7356e9ba4b2", size = 142920, upload-time = "2026-03-25T06:33:43.111Z" },
+    { url = "https://files.pythonhosted.org/packages/db/73/196f84c11c80c6e40e5f83be3108475f2185e814361552e69af4390dd46d/tushare-1.4.30-py3-none-any.whl", hash = "sha256:2861ab7eefcf8298b1359a84db3d67f0786901f90401094de4b7ead336f0e623", size = 142854, upload-time = "2026-12-18T08:04:31.867Z" },
 ]
 
 [[package]]
